@@ -445,6 +445,7 @@ function msgEl(m,i,chat){
   if(m.files&&m.files.length)h+='<div class="chips">'+m.files.map((f,fi)=>chipHTML(f,`data-act="getfile" data-mi="${i}" data-fi="${fi}"`)).join('')+'</div>';
   if(m.role==='model'){
     h+=`<div class="content md${live?' streaming':''}">${m.text?renderMd(m.text):(live?'<span class="dots"><i></i><i></i><i></i></span>':'')}</div>`;
+    if(m.usedModel&&!live)h+=`<div style="margin-top:6px;font-size:12px;color:var(--muted)">Answered by ${esc(m.usedModel)} because your selected model was busy.</div>`;
     if(m.error)h+=`<div class="err" style="display:flex;gap:8px;align-items:flex-start">${IC('warn')}<span>${esc(m.error)}</span></div>`;
     if(!live){
       h+='<div class="actions"><button type="button" class="btn sm" data-act="copymsg" data-i="'+i+'">Copy</button>';
@@ -529,6 +530,14 @@ async function send(){
   pending=[];input.value='';autosize();renderTray();
   await generate(chat);
 }
+const FALLBACKS=['gemini-2.5-flash','gemini-flash-latest','gemini-2.5-flash-lite','gemini-2.0-flash'];
+const RETRY_CODES=[429,500,502,503,504];
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function setStatus(chat,m,t){
+  if(m.text||chat.id!==activeId)return;
+  const el=document.querySelector(`.msg[data-i="${chat.messages.length-1}"] .content`);
+  if(el)el.innerHTML=`<div style="display:flex;align-items:center;gap:10px"><span class="dots"><i></i><i></i><i></i></span><span style="color:var(--muted);font-size:14px">${esc(t)}</span></div>`;
+}
 async function generate(chat){
   const m={role:'model',text:'',ts:Date.now()};
   chat.messages.push(m);chat.updated=Date.now();
@@ -554,13 +563,25 @@ async function generate(chat){
       systemInstruction:{parts:[{text:SYS+(settings.system?'\n\nUser instructions:\n'+settings.system:'')}]},
       generationConfig:{temperature:Number(settings.temperature)}
     };
-    const url=`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(settings.model)}:streamGenerateContent?alt=sse`;
-    const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':settings.apiKey},body:JSON.stringify(body),signal:controller.signal});
-    if(!res.ok){
-      let msg=res.status+' '+res.statusText;
-      try{const j=await res.json();msg=j.error?.message||msg}catch{}
-      throw new Error(msg);
+    // Try the chosen model first. If Google is overloaded, retry once, then fall back to other models.
+    const chain=[settings.model,...FALLBACKS.filter(x=>x!==settings.model)];
+    let res=null,lastErr='';
+    outer:for(let mi=0;mi<chain.length;mi++){
+      const model=chain[mi];
+      for(let attempt=0;attempt<2;attempt++){
+        if(controller.signal.aborted)throw new DOMException('Aborted','AbortError');
+        if(mi>0||attempt>0)setStatus(chat,m,mi>0?`Model busy, trying ${model}…`:'Model busy, retrying…');
+        const url=`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+        const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':settings.apiKey},body:JSON.stringify(body),signal:controller.signal});
+        if(r.ok){res=r;if(model!==settings.model)m.usedModel=model;break outer}
+        let msg=r.status+' '+r.statusText;
+        try{const j=await r.json();msg=j.error?.message||msg}catch{}
+        lastErr=msg;
+        if(!RETRY_CODES.includes(r.status))throw new Error(msg);
+        if(attempt===0)await sleep(1500);
+      }
     }
+    if(!res)throw new Error(lastErr||'The service is unavailable. Please try again in a minute.');
     const reader=res.body.getReader(),dec=new TextDecoder();let buf='';
     while(true){
       const {done,value}=await reader.read();if(done)break;
